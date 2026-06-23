@@ -13,7 +13,7 @@ from typing import Any, Dict, Optional, TypedDict
 from dataclasses import dataclass
 
 # MOSS API configuration
-MOSS_API_URL = os.environ.get("MOSS_API_URL", "https://moss-api-837703369688.us-central1.run.app")
+MOSS_API_URL = os.environ.get("MOSS_API_URL", "https://api.mosscomputing.com")
 MOSS_API_KEY = os.environ.get("MOSS_API_KEY")
 
 
