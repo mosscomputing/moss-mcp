@@ -7,6 +7,7 @@ These can be used directly or through the higher-level server/client wrappers.
 
 import hashlib
 import json
+import logging
 import os
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional, TypedDict
@@ -15,6 +16,34 @@ from dataclasses import dataclass
 # MOSS API configuration
 MOSS_API_URL = os.environ.get("MOSS_API_URL", "https://api.mosscomputing.com")
 MOSS_API_KEY = os.environ.get("MOSS_API_KEY")
+
+logger = logging.getLogger(__name__)
+
+# Keys whose values are redacted before sending to the MOSS API
+_SENSITIVE_KEYS = frozenset({
+    "password", "passwd", "secret", "token", "api_key", "apikey",
+    "access_key", "private_key", "credentials", "authorization",
+    "ssn", "credit_card", "card_number", "cvv",
+})
+
+
+def _redact_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Redact sensitive values before sending payload to the MOSS API.
+    
+    Replaces values for known sensitive keys with '[REDACTED]' so that
+    passwords, tokens, and other secrets are not transmitted in plaintext.
+    The payload_hash is computed on the original payload, so tamper
+    detection is unaffected.
+    """
+    redacted = {}
+    for key, value in payload.items():
+        if key.lower() in _SENSITIVE_KEYS:
+            redacted[key] = "[REDACTED]"
+        elif isinstance(value, dict):
+            redacted[key] = _redact_payload(value)
+        else:
+            redacted[key] = value
+    return redacted
 
 
 @dataclass
@@ -28,6 +57,7 @@ class MCPSignResult:
     blocked: bool = False
     block_reason: Optional[str] = None
     decision: str = "ALLOW"
+    mode: str = "enterprise"  # "enterprise" or "local" (dev only)
     
 
 @dataclass
@@ -67,7 +97,11 @@ def _create_envelope(
 def _local_sign(envelope: Dict[str, Any]) -> MCPSignResult:
     """
     Local signing when MOSS_API_KEY not set.
-    Creates a deterministic signature for development/testing.
+    Creates a deterministic signature for development/testing only.
+    
+    Local signatures are NOT cryptographically verified - they are dev-only
+    hashes that provide no tamper protection. The verified flag is False
+    to make this explicit.
     """
     sig_input = json.dumps(envelope, sort_keys=True)
     signature = hashlib.sha256(sig_input.encode()).hexdigest()
@@ -78,21 +112,27 @@ def _local_sign(envelope: Dict[str, Any]) -> MCPSignResult:
         signature_id=signature_id,
         timestamp=envelope["timestamp"],
         payload_hash=envelope["payload_hash"],
-        verified=True,
+        verified=False,
         blocked=False,
         decision="ALLOW",
+        mode="local",
     )
 
 
 async def _enterprise_sign(envelope: Dict[str, Any]) -> MCPSignResult:
-    """Sign via MOSS API for enterprise features (policies, ML-DSA-44, audit)."""
+    """Sign via MOSS API for enterprise features (policies, ML-DSA-44, audit).
+    
+    Fail-closed: if the API is unreachable, returns a BLOCKED result rather than
+    silently downgrading to local signing. This prevents an attacker from
+    disrupting API connectivity to bypass policy enforcement.
+    """
     import httpx
     
     async with httpx.AsyncClient() as client:
         try:
             response = await client.post(
                 f"{MOSS_API_URL}/v1/sign",
-                json={"envelope": envelope, "payload": envelope["payload"]},
+                json={"envelope": {**envelope, "payload": _redact_payload(envelope["payload"])}, "payload": _redact_payload(envelope["payload"])},
                 headers={"Authorization": f"Bearer {MOSS_API_KEY}"},
                 timeout=10.0,
             )
@@ -108,6 +148,7 @@ async def _enterprise_sign(envelope: Dict[str, Any]) -> MCPSignResult:
                     blocked=data.get("decision") == "BLOCK",
                     block_reason=data.get("block_reason"),
                     decision=data.get("decision", "ALLOW"),
+                    mode="enterprise",
                 )
             elif response.status_code == 403:
                 data = response.json()
@@ -120,14 +161,35 @@ async def _enterprise_sign(envelope: Dict[str, Any]) -> MCPSignResult:
                     blocked=True,
                     block_reason=data.get("detail", "Policy blocked"),
                     decision="BLOCK",
+                    mode="enterprise",
                 )
             else:
-                # Fall back to local signing on API error
-                return _local_sign(envelope)
+                # Fail-closed on non-200/403 responses
+                return MCPSignResult(
+                    signature="",
+                    signature_id="",
+                    timestamp=envelope["timestamp"],
+                    payload_hash=envelope["payload_hash"],
+                    verified=False,
+                    blocked=True,
+                    block_reason=f"MOSS API returned {response.status_code}",
+                    decision="BLOCK",
+                    mode="enterprise",
+                )
                 
-        except Exception:
-            # Fall back to local signing on network error
-            return _local_sign(envelope)
+        except Exception as exc:
+            # Fail-closed on network error - do NOT fall back to local signing
+            return MCPSignResult(
+                signature="",
+                signature_id="",
+                timestamp=envelope["timestamp"],
+                payload_hash=envelope["payload_hash"],
+                verified=False,
+                blocked=True,
+                block_reason=f"MOSS API unreachable: {type(exc).__name__}",
+                decision="BLOCK",
+                mode="enterprise",
+            )
 
 
 def sign_tool_request(
@@ -184,9 +246,19 @@ def sign_tool_request(
         import asyncio
         loop = asyncio.get_event_loop()
         if loop.is_running():
-            # We're in an async context, can't use run_until_complete
-            # Return local sign and let caller use async version
-            return _local_sign(envelope)
+            # We're in an async context - fail-closed instead of silently downgrading
+            logger.warning("sign_tool_request called in async context with MOSS_API_KEY set - use sign_tool_request_async instead")
+            return MCPSignResult(
+                signature="",
+                signature_id="",
+                timestamp=envelope["timestamp"],
+                payload_hash=envelope["payload_hash"],
+                verified=False,
+                blocked=True,
+                block_reason="Synchronous signing in async context - use sign_tool_request_async",
+                decision="BLOCK",
+                mode="enterprise",
+            )
         return loop.run_until_complete(_enterprise_sign(envelope))
     
     return _local_sign(envelope)
@@ -276,7 +348,18 @@ def sign_tool_response(
         try:
             loop = asyncio.get_event_loop()
             if loop.is_running():
-                return _local_sign(envelope)
+                logger.warning("sign_tool_response called in async context with MOSS_API_KEY set - use sign_tool_response_async instead")
+                return MCPSignResult(
+                    signature="",
+                    signature_id="",
+                    timestamp=envelope["timestamp"],
+                    payload_hash=envelope["payload_hash"],
+                    verified=False,
+                    blocked=True,
+                    block_reason="Synchronous signing in async context - use sign_tool_response_async",
+                    decision="BLOCK",
+                    mode="enterprise",
+                )
             return loop.run_until_complete(_enterprise_sign(envelope))
         except RuntimeError:
             return _local_sign(envelope)
@@ -364,7 +447,18 @@ def sign_resource_access(
         try:
             loop = asyncio.get_event_loop()
             if loop.is_running():
-                return _local_sign(envelope)
+                logger.warning("sign_resource_access called in async context with MOSS_API_KEY set")
+                return MCPSignResult(
+                    signature="",
+                    signature_id="",
+                    timestamp=envelope["timestamp"],
+                    payload_hash=envelope["payload_hash"],
+                    verified=False,
+                    blocked=True,
+                    block_reason="Synchronous signing in async context",
+                    decision="BLOCK",
+                    mode="enterprise",
+                )
             return loop.run_until_complete(_enterprise_sign(envelope))
         except RuntimeError:
             return _local_sign(envelope)
@@ -391,22 +485,12 @@ def verify_signed_request(
     Returns:
         MCPVerifyResult with valid=True/False
     """
-    # Compute expected hash
-    expected_hash = _compute_payload_hash(payload)
-    
-    # For local signatures, verify hash matches
+    # Local signatures are dev-only and NOT cryptographically verified
     if signature_id.startswith("local_"):
-        sig_input = json.dumps({
-            "payload_hash": expected_hash,
-            "payload": payload,
-        }, sort_keys=True)
-        expected_sig = hashlib.sha256(sig_input.encode()).hexdigest()
-        
-        # Note: This is simplified verification for local mode
-        # In production, verify against MOSS API
         return MCPVerifyResult(
-            valid=True,  # Local sigs are always "valid" for dev
+            valid=False,
             signature_id=signature_id,
+            error="Local signatures are not cryptographically verified (dev mode only)",
         )
     
     # For enterprise signatures, verify via API
@@ -450,10 +534,23 @@ def verify_signed_request(
         try:
             loop = asyncio.get_event_loop()
             if loop.is_running():
-                # Can't verify synchronously in async context
-                return MCPVerifyResult(valid=True, signature_id=signature_id)
+                # Cannot verify synchronously in async context - fail-closed
+                return MCPVerifyResult(
+                    valid=False,
+                    signature_id=signature_id,
+                    error="Cannot verify synchronously in async context - use verify_signed_request_async",
+                )
             return loop.run_until_complete(_verify())
         except RuntimeError:
-            return MCPVerifyResult(valid=True, signature_id=signature_id)
+            return MCPVerifyResult(
+                valid=False,
+                signature_id=signature_id,
+                error="No event loop available for verification",
+            )
     
-    return MCPVerifyResult(valid=True, signature_id=signature_id)
+    # No API key and not a local signature - cannot verify
+    return MCPVerifyResult(
+        valid=False,
+        signature_id=signature_id,
+        error="No MOSS_API_KEY set and signature is not a local dev signature",
+    )
