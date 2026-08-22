@@ -243,22 +243,28 @@ class MOSSMCPMiddleware:
             })
             return
         
-        # Process through MOSS
-        async def handler(msg: Dict[str, Any]) -> Dict[str, Any]:
-            # This is where the actual MCP server would process
-            # In middleware mode, we don't have direct access to handler
-            # This is a placeholder - real integration depends on MCP server
-            return {"jsonrpc": "2.0", "id": msg.get("id"), "result": {}}
-        
-        response_data = await self.process_message(request_data, handler)
-        response_body = json.dumps(response_data).encode()
-        
+        # In ASGI middleware mode, we cannot directly invoke the MCP server's
+        # tool handler because we don't have a reference to it (the ASGI
+        # middleware interface only sees HTTP requests, not MCP message
+        # handlers). The correct integration is to use `process_message()`
+        # directly in your MCP server's message loop, passing your tool
+        # handler as the second argument.
+        #
+        # Returning a 501 here is honest: the ASGI middleware shim cannot
+        # process MCP messages without a handler reference. Users should
+        # either:
+        #   1. Use `process_message(message, your_handler)` directly, OR
+        #   2. Use `wrap_mcp_client()` for client-side wrapping, OR
+        #   3. Use `MOSSMCPServer` which wires the handler automatically.
         await send({
             "type": "http.response.start",
-            "status": 200,
+            "status": 501,
             "headers": [[b"content-type", b"application/json"]],
         })
         await send({
             "type": "http.response.body",
-            "body": response_body,
+            "body": json.dumps({
+                "error": "ASGI middleware mode requires manual integration",
+                "detail": "Use process_message(message, handler) directly, or use MOSSMCPServer class. See moss_mcp documentation.",
+            }).encode(),
         })
